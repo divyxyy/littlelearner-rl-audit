@@ -1,0 +1,13 @@
+# Python environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# macOS metadata
+.DS_Store
+
+# Raw GPU evaluation outputs (keep data/tutor_clean_grade8.jsonl tracked)
+runs/
+runs/**/*.jsonl
