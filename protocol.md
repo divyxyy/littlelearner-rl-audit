@@ -105,12 +105,12 @@ Phase 1 evaluates the three public 5B LittleLearner checkpoints (exact Hugging F
   - **Rung 2 (Target):** Variables on both sides (`ax + b = cx + d`).
   - **Rung 3 (Target):** Distribution + variables on both sides (`a(x + b) = cx + d`, `a(x + b) = c(x + d)`).
 - **Verification invariants:** Every item's gold answer is independently verified by exact `fractions.Fraction` substitution, with zero verbatim answer leaks in prompts and explicit `template_family_id` tags for deduplication and family-level bootstrapping.
-- **Disjoint splits (MathCAMPS excluded from all training):**
-  - `data/phase2/train_pool.jsonl` — symbolic Rungs 1–3 training pool.
-  - `data/phase2/dev_split.jsonl` — difficulty-banding diagnostic, pilot, and mini-ablations.
-  - `data/phase2/sealed_transfer_test.jsonl` — **~100 items, frozen before any training** (held-out symbolic structures + independently written Grade 8 algebra word problems that cannot be solved via simple `gap ÷ rate` shortcuts).
-  - `data/phase2/k5_control_train.jsonl` — K–5 arithmetic/word-problem pool for the compute-matched RL control arm.
-  - `data/phase2/grade5_retention.jsonl` — Grade 5 MathCAMPS retention slice.
+- **Disjoint splits (MathCAMPS excluded from all training; frozen December 4, 2026 before any Phase 2 GPU runs):**
+  - `data/phase2/train_pool.jsonl` — 4,500 symbolic Rungs 1–3 items (1,500/rung), SHA-256 `040eaafb0ea4cc6f5f331149573650fab5c7f64d59250b8e92231ccb3317f814`.
+  - `data/phase2/dev_split.jsonl` — 180 symbolic Rungs 1–3 items (60/rung), SHA-256 `d18f420dca9022f32c24f765e20fc8fc371cb2d48bf669f76e0f3c6733a8e302`.
+  - `data/phase2/sealed_transfer_test.jsonl` — **100 items, frozen before any training** (60 held-out symbolic equations across 6 unseen structural families + 40 independently authored multi-step Grade 8 `8.EE.C.7b` word problems tagged `28 two_sided_contextual`, `11 one_sided_fixed_total`, `1 verbal_equation_translation`), SHA-256 `9c1c9b9020d894bc3a4a4e50d17045f4cbc5940d2a5057e5bbdff42b91d12eb1`.
+  - `data/phase2/k5_control_train.jsonl` — 4,500 synthetic K–5 arithmetic/word-problem items for the compute-matched RL control arm (MathCAMPS excluded), SHA-256 `afd27970bd6322f8b9b04d5e8fc5e6f020877a736d6860ff3681e7c6a37ee9b1`.
+  - `data/phase2/grade5_retention.jsonl` — Complete Grade 5 MathCAMPS single-numeric retention slice (all 678 items), SHA-256 `bd73fadaa73995849138dfae28ac07e6544d6653822098d4084ec57bb30ddd0e`.
 
 ### 2.3 Binary Verifier & Segmented Difficulty Banding
 
@@ -140,7 +140,13 @@ Phase 1 evaluates the three public 5B LittleLearner checkpoints (exact Hugging F
   1. `data/phase2/sealed_transfer_test.jsonl` (~100 items)
   2. MathCAMPS Grade 8 (`8.EE.C.7`, 100 items)
   3. `data/phase2/grade5_retention.jsonl` (Grade 5 retention check)
-- **Statistical & qualitative analysis (`analysis/analyze_phase2.py`):** Paired deltas (Grade 8 arm vs. zero-dose and vs. K–5 control), family-level bootstrap 95% confidence intervals (clustered by `template_family_id`), and qualitative trace audits verifying genuine symbolic algebra vs. arithmetic shortcuts.
+- **Statistical & qualitative analysis (`analysis/analyze_phase2.py`):**
+  - **Disaggregated reporting:** Report `sealed_transfer_test.jsonl` results separately for `symbolic_heldout` (`n=60`) and `word_problem_multistep_linear` (`n=40`, stratified by `two_sided_contextual` (`n=28`), `one_sided_fixed_total` (`n=11`), and `verbal_equation_translation` (`n=1`, reported descriptively only)) alongside the combined 100-item score.
+  - **Paired inference:** Paired deltas (Grade 8 arm vs. zero-dose and vs. K–5 control) with family-level bootstrap 95% confidence intervals (clustered by `template_family_id`).
+  - **Pre-registered question-independent `pass@64` guessing baseline:** Assign every item the identical deterministic 64-guess list of positive integers `{1, 2, ..., 64}` once each. Reference coverage on `sealed_transfer_test.jsonl`: **33/40 (`82.5%`)** on `word_problem_multistep_linear`, **4/60 (`6.7%`)** on `symbolic_heldout`, and **37/100 (`37.0%`)** overall. Report this baseline alongside model `pass@64` by subset; treat `symbolic_heldout` (low `6.7%` guessing coverage) as the primary `pass@64` transfer signal and require equation-modeling trace verification on word-problem gains.
+  - **Equation-modeling trace audit rubric (selection & grading):**
+    - *Selection:* Audit **100%** of greedy `pass@1` passing word-problem traces per checkpoint; for `pass@64` passing word problems where greedy failed, inspect the earliest passing sample (all items if ≤ 20 pass, or a fixed-seed stratified sample of 20 items across families if > 20 pass).
+    - *Valid-equation criterion:* A passing word-problem trace is credited as algebraic equation modeling only if it (a) uses an explicit variable for the unknown, (b) states a mathematically equivalent equation representing the prompt's quantities and relationship, and (c) derives the final scalar via valid algebraic steps from that equation (not an unmodeled arithmetic workaround or lucky guess). Report raw scalar accuracy and equation-verified pass counts side by side.
 - **Pre-committed interpretation rules (Yue et al. 2025; ProRL 2025):**
   - **`pass@1` increases while `pass@64` stays flat:** Probability sharpening of already-reachable trajectories.
   - **Gains at both `pass@1` and `pass@64` on held-out symbolic/word tasks (exceeding K–5 control without Grade 5 collapse):** Bounded capability transfer.
