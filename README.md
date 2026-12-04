@@ -9,9 +9,13 @@ Phase 1 benchmark audit, exact numeric grading suite, and GPU evaluation pipelin
 - `data/grade6_8_audit_sample.csv` — 15-item Grade 6–8 manual audit sample.
 - `data/tutor_clean_grade8.jsonl` — 20 tutor-written, single-numeric `8.EE.C.7` problems (distribution, negative coefficients, variables on both sides, and word problems).
 - `scripts/grader.py` — Exact `Fraction`-based answer extraction and equivalence grader (`Answer: <number>`).
-- `scripts/test_grader.py` — Unit tests for `scripts/grader.py`.
-- `scripts/run_phase1_eval.py` — Resume-safe vLLM GPU evaluation runner (greedy pass@1 + Grade 8 pass@16).
-- `protocol.md` — Frozen Phase 1 dataset counts, checkpoints, decoding parameters, and benchmark-validity notes.
+- `scripts/test_grader.py` — Unit tests for `scripts/grader.py` (9/9 passing).
+- `scripts/run_phase1_eval.py` — Resume-safe vLLM GPU evaluation runner (greedy `pass@1` + Grade 8 `pass@16`).
+- `analysis/analyze_phase1.py` — Computes slice/grade/`pass@16` tables and exports Phase 1 figures and stratified error-audit CSV.
+- `report/phase1_audit_memo.md` — Phase 1 quantitative summary, benchmark-validity audit, and Phase 2 design implications.
+- `report/fig1_accuracy_by_grade.png`, `report/fig2_grade8_stress_test.png`, `report/error_audit_sample.csv` — Generated Phase 1 figures and 63-item error-audit sample.
+- `protocol.md` — Global operational invariants, frozen Phase 1 protocol, and pre-registered Phase 2 RLVR protocol.
+- `project_plan.md` — Master project plan across Phases 1–3.
 
 ## Local Setup & Verification (macOS / CPU)
 

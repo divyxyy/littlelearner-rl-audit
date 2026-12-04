@@ -59,12 +59,7 @@ DEFAULT_MODELS = [
     "littlelearner/unfiltered-5b-grpo-math-expert",
 ]
 
-PROMPT_TEMPLATE = (
-    "Solve the following math problem step by step in plain prose. "
-    "On the final line, write your final numerical answer in the exact format:\n"
-    "Answer: <number>\n\n"
-    "Problem:\n{question}"
-)
+PROMPT_TEMPLATE = "{question}"
 
 
 def load_completed_ids(jsonl_path: Path) -> set[str]:
