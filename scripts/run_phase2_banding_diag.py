@@ -314,7 +314,15 @@ def main() -> None:
     parser.add_argument("--n-samples", type=int, default=16)
     parser.add_argument("--max-new-tokens", type=int, default=512)
     parser.add_argument("--batch-size", type=int, default=30)
+    parser.add_argument(
+        "--dtype",
+        type=str,
+        default="auto",
+        choices=["auto", "bfloat16", "float16"],
+        help="Model dtype; 'auto' picks bfloat16 on SM>=8.0 (L4/A100) and float16 on T4/V100.",
+    )
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.90)
+    parser.add_argument("--enforce-eager", action="store_true")
     parser.add_argument("--smoke-test", action="store_true")
     args = parser.parse_args()
 
@@ -328,20 +336,31 @@ def main() -> None:
 
     slug = args.model.split("/")[-1]
     sha = get_model_sha(args.model)
-    print(f"Loading {args.model} (sha: {sha[:12]}) ...")
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+    if args.dtype == "auto":
+        if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8:
+            resolved_dtype = "bfloat16"
+        else:
+            resolved_dtype = "float16"
+    else:
+        resolved_dtype = args.dtype
+    print(f"Loading {args.model} (sha: {sha[:12]}) on {gpu_name} with dtype={resolved_dtype} ...")
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     llm = LLM(
         model=args.model,
-        dtype="bfloat16",
+        dtype=resolved_dtype,
         max_model_len=4096,
         gpu_memory_utilization=args.gpu_memory_utilization,
+        enforce_eager=args.enforce_eager,
     )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     summary_payload: dict[str, Any] = {
         "model": args.model,
         "sha": sha,
+        "gpu": gpu_name,
+        "dtype": resolved_dtype,
         "dev_jsonl": str(args.dev_jsonl),
         "n_items": len(items),
         "n_samples": args.n_samples,
