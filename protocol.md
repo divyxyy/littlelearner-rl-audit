@@ -94,7 +94,7 @@ Phase 1 evaluates the three public 5B LittleLearner checkpoints (exact Hugging F
 
 ### 2.1 Base Model & Training Regime
 
-- **Base checkpoint:** [`littlelearner/littlelearner-1.3b-chatty`](https://huggingface.co/littlelearner/littlelearner-1.3b-chatty) (pinned commit SHA to be recorded upon first load).
+- **Base checkpoint:** [`littlelearner/littlelearner-1.3b-chatty`](https://huggingface.co/littlelearner/littlelearner-1.3b-chatty) (pinned commit SHA prefix: `b49234e7812a`, verified during Step 2.2 on NVIDIA L4 in `bfloat16`).
 - **Method:** Full-parameter GRPO via TRL `GRPOTrainer` with vLLM-backed rollouts on a single 80 GB A100 (eliminating LoRA capacity confounds; compared against `r=64` LoRA in a Step 2.4 mini-ablation to inform Phase 3).
 - **Prompting & generation:** Raw `{question}` prompt, checkpoint tokenizer, `max_new_tokens=512`.
 
@@ -112,18 +112,23 @@ Phase 1 evaluates the three public 5B LittleLearner checkpoints (exact Hugging F
   - `data/phase2/k5_control_train.jsonl` — 4,500 synthetic K–5 arithmetic/word-problem items for the compute-matched RL control arm (MathCAMPS excluded), SHA-256 `afd27970bd6322f8b9b04d5e8fc5e6f020877a736d6860ff3681e7c6a37ee9b1`.
   - `data/phase2/grade5_retention.jsonl` — Complete Grade 5 MathCAMPS single-numeric retention slice (all 678 items), SHA-256 `bd73fadaa73995849138dfae28ac07e6544d6653822098d4084ec57bb30ddd0e`.
 
-### 2.3 Binary Verifier & Segmented Difficulty Banding
+### 2.3 Binary Verifier & Segmented Difficulty Banding (Locked — Option B)
 
-- **Reward function:** Deterministic binary wrapper around `scripts/grader.py` (`1.0` for exact verified final `Answer:`, `0.0` otherwise; gold answer never enters the prompt; parse failures logged separately from math errors).
-- **Pre-training banding diagnostic (Step 2.2):** 16 samples/item on `littlelearner-1.3b-chatty` across Rungs 1–3 of `dev_split.jsonl` to confirm which rung yields `1–15/16` mixed-reward groups.
-- **Segmented re-banding rule `[TBD — lock after Step 2.2]`:** Every `150–300` GRPO steps (exact cadence to be locked), re-filter the active training pool to items the current policy solves `1–15/16` times (matching LittleLearner Appendix C.4).
+- **Reward function (`scripts/reward_verifier.py`):** Deterministic binary wrapper around `scripts/grader.py` (`1.0` for exact verified final `Answer:`, `0.0` otherwise; gold answer never enters the prompt; parse failures, wrong math, and zero-variance group fractions tracked separately).
+- **Step 2.2 empirical diagnostic results (`littlelearner-1.3b-chatty` on `dev_split.jsonl`, `N = 180`, `n = 16`, `top_p = 0.95`, `max_new_tokens = 512`, L4 `bfloat16`):**
+  - **`T = 1.00` (5,000.9 comp tok/s, 96.2s):** Clean reasoning (`0.0%–0.1%` truncation; `10.1%–21.8%` parse failure). Mixed `1–15/16` band: **Rung 1 = `12/60` (`20.0%`)** (`r1_onestep_addsub` `50.0%`), **Rung 2 = `2/60` (`3.3%`)**, **Rung 3 = `4/60` (`6.7%`)**; **Overall = `18/180` (`10.0%`)**, `0/180` saturated. Extrapolates to ~450 active trainable items in the 4,500-item `train_pool.jsonl`.
+  - **`T = 2.00` (4,483.7 comp tok/s, 289.5s):** Severe off-manifold collapse (`98.2%–99.8%` parse failure, `77.6%–80.4%` truncation, only `1/180` (`0.6%`) mixed-band items). Eliminated as a rollout setting under `top_p = 0.95`.
+- **Locked Option B segmented re-banding rule (faithful to LittleLearner Appendix C.4):**
+  - Keep `train_pool.jsonl` (4,500 items, Rungs 1–3) completely unmodified so Phase 2 cleanly isolates Zach's RL-compute scaling hypothesis without bespoke K–5 curriculum bridging.
+  - **Initial banding (Step 0) & periodic re-banding (every `200` GRPO updates):** Run `scripts/reband_pool.py` (`n = 16`, `T = 1.0`, `top_p = 0.95`, `max_new_tokens = 512`) over `train_pool.jsonl` and filter the active training pool strictly to items the current policy solves **`1–15/16` times**. Log active-pool size and per-rung unlocked counts at every re-band cycle.
+  - *Fallback transparency:* If re-banding stalls across the Grade 6 signed-number barrier after 20M–50M tokens, report that null/plateau result honestly as evidence on raw RL compute scaling before considering any Option A curriculum-bridge follow-up.
 
 ### 2.4 Mini-Ablations & Frozen Training Recipe
 
-- **Pre-freeze dev ablations (~2M completion tokens each on `dev_split.jsonl`):**
-  1. Rollout temperature `1.0` vs. `2.0` (testing the bounded-corpus unlock temperature).
-  2. Full-parameter GRPO vs. high-rank LoRA (`r=64`, all linear layers) on 1.3B.
-- **Frozen Phase 2 recipe `[TBD — lock after Step 2.4]`:** Record winning rollout temperature, KL coefficient, learning rate, batch/group size, re-banding cadence, and measured `completion_tok/s` + `CUs / 1M tokens` here before launching the 100M-token dose curve.
+- **Pre-freeze dev ablations (~2M completion tokens each on `dev_split.jsonl` / active band):**
+  1. **Rollout temperature `1.0` vs. `1.25`** (updated from `1.0 vs. 2.0` after Step 2.2 proved `T = 2.0` at `top_p = 0.95` collapses with `99%` parse failures on `1.3b-chatty`).
+  2. **Full-parameter GRPO vs. high-rank LoRA (`r = 64`, all linear layers)** on 1.3B.
+- **Frozen Phase 2 recipe `[TBD — lock after Step 2.4]`:** Record winning rollout temperature, KL coefficient, learning rate, batch/group size, and measured `completion_tok/s` + `CUs / 1M tokens` here before launching the 100M-token dose curve.
 
 ### 2.5 Dose-Response Arms, Checkpoints & Telemetry
 
