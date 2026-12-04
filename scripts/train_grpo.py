@@ -334,6 +334,7 @@ def main() -> None:
     parser.add_argument("--beta", type=float, default=0.04, help="KL penalty coefficient.")
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--top-p", type=float, default=0.95)
+    parser.add_argument("--top-k", type=int, default=512, help="Required >0 by TRL vLLM importance sampling when top_p < 1.0.")
     parser.add_argument("--max-prompt-length", type=int, default=512)
     parser.add_argument("--max-completion-length", type=int, default=512)
     parser.add_argument("--max-steps", type=int, default=200)
@@ -409,7 +410,7 @@ def main() -> None:
 
     model = AutoModelForCausalLM.from_pretrained(
         args.model,
-        torch_dtype=dtype,
+        dtype=dtype,
     )
     model.config.use_cache = False
 
@@ -586,6 +587,7 @@ def main() -> None:
         "max_completion_length": args.max_completion_length,
         "temperature": args.temperature,
         "top_p": args.top_p,
+        "top_k": args.top_k,
         "max_steps": args.max_steps,
         "save_strategy": "steps",
         "save_steps": args.save_steps,
@@ -643,6 +645,7 @@ def main() -> None:
         "beta": args.beta,
         "temperature": args.temperature,
         "top_p": args.top_p,
+        "top_k": args.top_k,
         "max_completion_length": args.max_completion_length,
         "max_steps": args.max_steps,
         "save_steps": args.save_steps,
