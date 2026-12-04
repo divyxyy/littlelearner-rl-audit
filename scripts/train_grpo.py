@@ -331,6 +331,8 @@ def main() -> None:
     parser.add_argument("--per-device-train-batch-size", type=int, default=16)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=4)
     parser.add_argument("--learning-rate", type=float, default=1e-6)
+    parser.add_argument("--lr-scheduler-type", type=str, default="constant")
+    parser.add_argument("--warmup-steps", type=int, default=0)
     parser.add_argument("--beta", type=float, default=0.04, help="KL penalty coefficient.")
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--top-p", type=float, default=0.95)
@@ -404,13 +406,23 @@ def main() -> None:
     tokenizer.padding_side = "left"
 
     use_bf16 = torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8
-    dtype = torch.bfloat16 if use_bf16 else torch.float16
+    # CRITICAL: Full-parameter training at lr=1e-6 MUST keep fp32 master weights (pure bf16
+    # weights round 1e-6 AdamW updates to 0 under bf16 ULP!). With fp32 master weights +
+    # GRPOConfig(bf16=True), forward/backward & vLLM still run fast bf16 while updates are exact.
+    # For PEFT LoRA, frozen base weights can stay bf16 because LoRA adapters are fp32.
+    if args.lora_r > 0:
+        load_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    else:
+        load_dtype = torch.float32
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
-    print(f"Loading model {args.model} on {gpu_name} (dtype={dtype}, lora_r={args.lora_r}) ...")
+    print(
+        f"Loading model {args.model} on {gpu_name} "
+        f"(load_dtype={load_dtype}, amp_bf16={use_bf16}, lora_r={args.lora_r}) ..."
+    )
 
     model = AutoModelForCausalLM.from_pretrained(
         args.model,
-        dtype=dtype,
+        dtype=load_dtype,
     )
     model.config.use_cache = False
 
@@ -579,6 +591,8 @@ def main() -> None:
         "bf16": use_bf16,
         "fp16": not use_bf16,
         "learning_rate": args.learning_rate,
+        "lr_scheduler_type": args.lr_scheduler_type,
+        "warmup_steps": args.warmup_steps,
         "beta": args.beta,
         "per_device_train_batch_size": args.per_device_train_batch_size,
         "gradient_accumulation_steps": args.gradient_accumulation_steps,
@@ -622,9 +636,17 @@ def main() -> None:
     trainer = GRPOTrainer(**trainer_kwargs)
     callback.trainer_ref = trainer
 
-    # Record initial parameter checksum to verify weights actually update
+    # Record initial parameter checksum + sample tensor snapshot to verify exact weight updates
     init_checksum = compute_param_checksum(trainer.model)
-    print(f"Initial trainable parameter L2 norm: {init_checksum:.6f}")
+    probe_names: list[str] = []
+    probe_inits: dict[str, Any] = {}
+    trainable_named = [(n, p) for n, p in trainer.model.named_parameters() if p.requires_grad]
+    for idx in sorted({0, len(trainable_named) // 2, max(0, len(trainable_named) - 1)}):
+        if trainable_named:
+            name, param = trainable_named[idx]
+            probe_names.append(name)
+            probe_inits[name] = param.detach().float().cpu().clone()
+    print(f"Initial trainable parameter L2 norm: {init_checksum:.6f} (probing {len(probe_names)} tensors)")
 
     # Persist run configuration metadata
     run_meta = {
@@ -632,7 +654,8 @@ def main() -> None:
         "train_jsonl": str(args.train_jsonl),
         "active_pool_size": active_pool_size,
         "gpu": gpu_name,
-        "dtype": str(dtype),
+        "load_dtype": str(load_dtype),
+        "amp_bf16": use_bf16,
         "lora_r": args.lora_r,
         "seed": args.seed,
         "reband_cycle": args.reband_cycle,
@@ -642,6 +665,8 @@ def main() -> None:
         "per_device_train_batch_size": args.per_device_train_batch_size,
         "gradient_accumulation_steps": args.gradient_accumulation_steps,
         "learning_rate": args.learning_rate,
+        "lr_scheduler_type": args.lr_scheduler_type,
+        "warmup_steps": args.warmup_steps,
         "beta": args.beta,
         "temperature": args.temperature,
         "top_p": args.top_p,
@@ -664,6 +689,14 @@ def main() -> None:
 
     final_checksum = compute_param_checksum(trainer.model)
     delta_norm = abs(final_checksum - init_checksum)
+    probe_l2_sq = 0.0
+    probe_max_abs = 0.0
+    for name, param in trainer.model.named_parameters():
+        if name in probe_inits:
+            diff = param.detach().float().cpu() - probe_inits[name]
+            probe_l2_sq += float(diff.pow(2).sum().item())
+            probe_max_abs = max(probe_max_abs, float(diff.abs().max().item()))
+    probe_l2 = math.sqrt(probe_l2_sq)
     session_elapsed = time.time() - session_t0
     tracker_state_path.write_text(
         json.dumps(tracker.state_dict(session_elapsed), indent=2),
@@ -673,7 +706,9 @@ def main() -> None:
     print("\n=== Training Session Summary ===")
     print(f"  Initial param L2 norm:               {init_checksum:.6f}")
     print(f"  Final param L2 norm:                 {final_checksum:.6f}")
-    print(f"  |Delta L2 norm| (weights changed?):  {delta_norm:.6f}")
+    print(f"  |Delta L2 norm|:                     {delta_norm:.6f}")
+    print(f"  Probe ||W_final - W_init||_2:        {probe_l2:.6e}")
+    print(f"  Probe max|W_final - W_init|:         {probe_max_abs:.6e}")
     print(f"  Cumulative completion tokens:        {tracker.cumulative_completion_tokens:,}")
     print(f"  Cumulative verifier stats:           {tracker.verifier.cumulative_stats()}")
     print(f"  Final checkpoint saved ->            {final_dir}")
