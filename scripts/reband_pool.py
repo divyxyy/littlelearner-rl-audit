@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import shutil
 import sys
 import time
 from collections import defaultdict
@@ -32,6 +33,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from eval_phase2_dev import is_peft_adapter_dir, maybe_merge_peft_to_tmp  # noqa: E402
 from reward_verifier import score_single  # noqa: E402
 from run_phase2_banding_diag import (  # noqa: E402
     format_chat_prompt,
@@ -106,17 +108,8 @@ def main() -> None:
         resolved_dtype = args.dtype
 
     sha = get_model_sha(args.model) if not Path(args.model).exists() else "local_checkpoint"
-    print(f"Loading {args.model} (sha={sha[:12]}) on {gpu_name} ({resolved_dtype}) ...")
-
-    tokenizer = AutoTokenizer.from_pretrained(tok_source)
-    llm = LLM(
-        model=args.model,
-        tokenizer=tok_source,
-        dtype=resolved_dtype,
-        max_model_len=4096,
-        gpu_memory_utilization=args.gpu_memory_utilization,
-        enforce_eager=args.enforce_eager,
-    )
+    is_lora = is_peft_adapter_dir(args.model)
+    print(f"Loading {args.model} (sha={sha[:12]}, peft_lora={is_lora}) on {gpu_name} ({resolved_dtype}) ...")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     rollouts_path = args.out_dir / f"reband_cycle_{args.cycle}_rollouts.jsonl"
@@ -138,54 +131,77 @@ def main() -> None:
     new_comp_tokens = 0
 
     if remaining:
-        with rollouts_path.open("a", encoding="utf-8") as f:
-            for start in range(0, len(remaining), args.batch_size):
-                chunk = remaining[start : start + args.batch_size]
-                prompts = [format_chat_prompt(tokenizer, it["question"]) for it in chunk]
-                outputs = llm.generate(prompts, sampling_params, use_tqdm=False)
+        load_path, merged_tok_path, tmp_dir = maybe_merge_peft_to_tmp(
+            args.model, resolved_dtype, f"reband_c{args.cycle}"
+        )
+        effective_tok = args.tokenizer or merged_tok_path
+        llm = None
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(effective_tok)
+            llm = LLM(
+                model=load_path,
+                tokenizer=effective_tok,
+                dtype=resolved_dtype,
+                max_model_len=4096,
+                gpu_memory_utilization=args.gpu_memory_utilization,
+                enforce_eager=args.enforce_eager,
+            )
+            with rollouts_path.open("a", encoding="utf-8") as f:
+                for start in range(0, len(remaining), args.batch_size):
+                    chunk = remaining[start : start + args.batch_size]
+                    prompts = [format_chat_prompt(tokenizer, it["question"]) for it in chunk]
+                    outputs = llm.generate(prompts, sampling_params, use_tqdm=False)
 
-                for it, out in zip(chunk, outputs):
-                    num_correct = 0
-                    num_pf = 0
-                    num_wrong_math = 0
-                    num_trunc = 0
-                    item_comp_tokens = 0
-                    for o in out.outputs:
-                        _, grade = score_single(o.text, it["answer"])
-                        tok_len = len(o.token_ids) if getattr(o, "token_ids", None) is not None else 0
-                        item_comp_tokens += tok_len
-                        if getattr(o, "finish_reason", None) == "length":
-                            num_trunc += 1
-                        if grade.is_correct:
-                            num_correct += 1
-                        elif grade.parse_failed:
-                            num_pf += 1
-                        else:
-                            num_wrong_math += 1
+                    for it, out in zip(chunk, outputs):
+                        num_correct = 0
+                        num_pf = 0
+                        num_wrong_math = 0
+                        num_trunc = 0
+                        item_comp_tokens = 0
+                        for o in out.outputs:
+                            _, grade = score_single(o.text, it["answer"])
+                            tok_len = len(o.token_ids) if getattr(o, "token_ids", None) is not None else 0
+                            item_comp_tokens += tok_len
+                            if getattr(o, "finish_reason", None) == "length":
+                                num_trunc += 1
+                            if grade.is_correct:
+                                num_correct += 1
+                            elif grade.parse_failed:
+                                num_pf += 1
+                            else:
+                                num_wrong_math += 1
 
-                    new_comp_tokens += item_comp_tokens
-                    rec = {
-                        "item_id": str(it["id"]),
-                        "group": str(it.get("rung", it.get("grade", "all"))),
-                        "template_family_id": str(it.get("template_family_id", "unknown")),
-                        "n_samples": len(out.outputs),
-                        "num_correct": num_correct,
-                        "num_parse_failed": num_pf,
-                        "num_wrong_math": num_wrong_math,
-                        "num_truncated": num_trunc,
-                        "completion_tokens": item_comp_tokens,
-                        "in_active_band": args.min_correct <= num_correct <= args.max_correct,
-                    }
-                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                    existing[rec["item_id"]] = rec
+                        new_comp_tokens += item_comp_tokens
+                        rec = {
+                            "item_id": str(it["id"]),
+                            "group": str(it.get("rung", it.get("grade", "all"))),
+                            "template_family_id": str(it.get("template_family_id", "unknown")),
+                            "n_samples": len(out.outputs),
+                            "num_correct": num_correct,
+                            "num_parse_failed": num_pf,
+                            "num_wrong_math": num_wrong_math,
+                            "num_truncated": num_trunc,
+                            "completion_tokens": item_comp_tokens,
+                            "in_active_band": args.min_correct <= num_correct <= args.max_correct,
+                        }
+                        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        existing[rec["item_id"]] = rec
 
-                f.flush()
-                elapsed = time.time() - t0
-                tok_s = new_comp_tokens / max(1e-6, elapsed)
-                print(
-                    f"  Re-banded {min(start + len(chunk), len(remaining))}/{len(remaining)} "
-                    f"({elapsed:.1f}s | {new_comp_tokens:,} comp tok | {tok_s:.1f} comp tok/s)"
-                )
+                    f.flush()
+                    elapsed = time.time() - t0
+                    tok_s = new_comp_tokens / max(1e-6, elapsed)
+                    print(
+                        f"  Re-banded {min(start + len(chunk), len(remaining))}/{len(remaining)} "
+                        f"({elapsed:.1f}s | {new_comp_tokens:,} comp tok | {tok_s:.1f} comp tok/s)"
+                    )
+        finally:
+            if llm is not None:
+                del llm
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if tmp_dir is not None and tmp_dir.exists():
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
     elapsed_total = time.time() - t0
     ordered_recs = [existing[str(it["id"])] for it in pool_items if str(it["id"]) in existing]
@@ -209,6 +225,7 @@ def main() -> None:
     report = {
         "cycle": args.cycle,
         "model": args.model,
+        "is_peft_lora": is_lora,
         "sha": sha,
         "gpu": gpu_name,
         "dtype": resolved_dtype,
@@ -239,11 +256,6 @@ def main() -> None:
     )
     print(f"Active pool -> {active_path}")
     print(f"Report      -> {report_path}")
-
-    del llm
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":

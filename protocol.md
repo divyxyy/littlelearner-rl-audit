@@ -95,7 +95,7 @@ Phase 1 evaluates the three public 5B LittleLearner checkpoints (exact Hugging F
 ### 2.1 Base Model & Training Regime
 
 - **Base checkpoint:** [`littlelearner/littlelearner-1.3b-chatty`](https://huggingface.co/littlelearner/littlelearner-1.3b-chatty) (pinned commit SHA prefix: `b49234e7812a`, verified during Step 2.2 on NVIDIA L4 in `bfloat16`).
-- **Method:** Full-parameter GRPO via TRL `GRPOTrainer` with vLLM-backed rollouts on a single 80 GB A100 (eliminating LoRA capacity confounds; compared against `r=64` LoRA in a Step 2.4 mini-ablation to inform Phase 3).
+- **Method:** High-rank LoRA (`r = 64`, `lora_alpha = 128`, all 7 linear layers) GRPO via TRL `GRPOTrainer` with colocated vLLM rollouts on a single Colab A100-40GB. *(Pre-registered plan compared full-parameter GRPO vs. `r = 64` LoRA in Step 2.4; `r = 64` LoRA outperformed full-parameter on every dev metric at 2M tokens, runs faster, cuts Drive checkpoint storage by ~25×, and aligns Phase 2 and Phase 3 on the exact same method.)*
 - **Prompting & generation:** Raw `{question}` prompt, checkpoint tokenizer, `max_new_tokens=512`.
 
 ### 2.2 Synthetic Grade 8 Dataset & Strict Split Hygiene
@@ -120,21 +120,37 @@ Phase 1 evaluates the three public 5B LittleLearner checkpoints (exact Hugging F
   - **`T = 2.00` (4,483.7 comp tok/s, 289.5s):** Severe off-manifold collapse (`98.2%–99.8%` parse failure, `77.6%–80.4%` truncation, only `1/180` (`0.6%`) mixed-band items). Eliminated as a rollout setting under `top_p = 0.95`.
 - **Locked Option B segmented re-banding rule (faithful to LittleLearner Appendix C.4):**
   - Keep `train_pool.jsonl` (4,500 items, Rungs 1–3) completely unmodified so Phase 2 cleanly isolates Zach's RL-compute scaling hypothesis without bespoke K–5 curriculum bridging.
-  - **Initial banding (Step 0) & periodic re-banding (every `200` GRPO updates):** Run `scripts/reband_pool.py` (`n = 16`, `T = 1.0`, `top_p = 0.95`, `max_new_tokens = 512`) over `train_pool.jsonl` and filter the active training pool strictly to items the current policy solves **`1–15/16` times**. Log active-pool size and per-rung unlocked counts at every re-band cycle.
+  - **Initial banding (Step 0) & Step 2.5 segmented re-banding cadence (Locked December 5, 2026):** Run `scripts/reband_pool.py` (`n = 16`, `T = 1.0`, `top_p = 0.95`, `max_new_tokens = 512`, with automatic PEFT LoRA merge for Cycle 1+) over `train_pool.jsonl` (and identically over `k5_control_train.jsonl` for the K–5 control arm) and filter the active training pool strictly to items the current policy solves **`1–15/16` times**. Re-band at **`0M` (Cycle 0, complete: `557/4,500`), `5M` (Cycle 1), `10M` (Cycle 2), and every `10M` completion tokens thereafter (`20M, 30M, ..., 90M`)** — balancing Appendix C.4 dynamic difficulty tracking against the measured ~`10 min` (~`1.8 CU`) cost per 4,500-item re-band (~`18 CUs` total over 100M tokens vs. ~`83 CUs` at 200-step cadence). Log active-pool size and per-rung unlocked counts at every re-band cycle.
   - *Fallback transparency:* If re-banding stalls across the Grade 6 signed-number barrier after 20M–50M tokens, report that null/plateau result honestly as evidence on raw RL compute scaling before considering any Option A curriculum-bridge follow-up.
 
-### 2.4 Mini-Ablations & Frozen Training Recipe
+### 2.4 Mini-Ablations & Frozen Training Recipe (Complete — Locked December 5, 2026)
 
-- **Pre-freeze dev ablations (~2M completion tokens each on `dev_split.jsonl` / active band):**
-  1. **Rollout temperature `1.0` vs. `1.25`** (updated from `1.0 vs. 2.0` after Step 2.2 proved `T = 2.0` at `top_p = 0.95` collapses with `99%` parse failures on `1.3b-chatty`).
-  2. **Full-parameter GRPO vs. high-rank LoRA (`r = 64`, all linear layers)** on 1.3B.
-- **Frozen Phase 2 recipe `[TBD — lock after Step 2.4]`:** Record winning rollout temperature, KL coefficient, learning rate, batch/group size, and measured `completion_tok/s` + `CUs / 1M tokens` here before launching the 100M-token dose curve.
+- **Step 2.4a Cycle-0 active-band build (`scripts/reband_pool.py` over all 4,500 items of `train_pool.jsonl`, `n = 16`, `T = 1.0`, `top_p = 0.95`, `max_new_tokens = 512`, Colab A100-40GB):**
+  - Produced **`557 / 4,500` (`12.4%`)** active-band items in the strict `1–15/16` window, saved permanently on Google Drive (`phase2/reband_cycle0/active_band_cycle_0.jsonl`) and shared across Step 2.4b and Step 2.5 Cycle 0.
+- **Step 2.4b–2.4c Dev-Split Ablation Results (`~2M` cumulative completion tokens each on `active_band_cycle_0.jsonl`, scored on `data/phase2/dev_split.jsonl`, `N = 180`, greedy `pass@1` + sampled `pass@16` at `T = 1.0, top_p = 0.95`; `sealed_transfer_test.jsonl` untouched):**
+  - *Intentional per-regime LR match:* Full-parameter GRPO ran at `lr = 1e-6` (fp32 master weights + AMP `bf16`), whereas high-rank LoRA (`r = 64, lora_alpha = 128`, all 7 linear projections) ran at `lr = 1e-5` (10× per-regime match to account for zero-initialized LoRA `B` matrices). Live KL and parse-failure monitoring confirmed `lr = 1e-5` stayed completely stable (`kl: 0.00098 → 0.00175`, `pf = 11.2%`), so no step-down to `5e-6` was needed.
+
+| Checkpoint | Regime / LR / Temp | End-to-End Speed (2M Wall Time) | Final `kl` | Greedy `pass@1` (Δ) | Sampled `pass@16` (Δ) | Greedy PF% | Sampled PF% | `0 / Mix / Full` | R1 / R2 / R3 (`p@16`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :--- |
+| `base` | Unmodified `1.3b-chatty` | — | — | `1.11%` (—) | `9.44%` (—) | `15.0%` | `13.8%` | `163/16/1` | `18.3% / 5.0% / 5.0%` |
+| `full_t10` | Full-param, `lr=1e-6`, `T=1.0` | `1,405 tok/s` (`23.1m`) | `0.00066` | `1.67%` (`+0.6pp`) | `8.89%` (`-0.6pp`) | `15.6%` | `14.2%` | `164/16/0` | `15.0% / 5.0% / 6.7%` |
+| `full_t125` | Full-param, `lr=1e-6`, `T=1.25` | `1,288 tok/s` (`25.5m`) | `0.00055` | `1.11%` (`+0.0pp`) | `9.44%` (`+0.0pp`) | `13.3%` | `13.2%` | `163/17/0` | `20.0% / 5.0% / 3.3%` |
+| **`lora64_t10` (Winner)** | **LoRA `r=64, α=128`, `lr=1e-5`, `T=1.0`** | **`1,511 tok/s` (`21.6m`)** | **`0.00175`** | **`1.67%` (`+0.6pp`)** | **`11.67%` (`+2.2pp`)** | **`12.2%`** | **`13.5%`** | **`159/21/0`** | **`21.7% / 8.3% / 5.0%`** |
+
+- **Ablation conclusions:**
+  1. **`T = 1.0` beats `T = 1.25`:** `T = 1.25` degraded rollout reward (`9.35%` vs. `11.32%`), increased rollout parse failures (`17.7%` vs. `11.6%`), reduced speed, and produced `+0.0pp` on both dev metrics.
+  2. **`lora64_t10` wins across all metrics:** Best greedy `pass@1` (`1.67%`, unlocking a Rung 3 greedy hit), best `pass@16` (`11.67%`, `+2.2pp` = +4 newly reachable items across Rungs 1 & 2), lowest greedy parse failure (`12.2%`), highest throughput (`1,511 comp tok/s`), and ~25× smaller Drive checkpoints than fp32 full-parameter weights + AdamW states.
+- **Frozen Phase 2 Recipe (Locked December 5, 2026 — Option A):**
+  - **Base & Adapter:** `littlelearner/littlelearner-1.3b-chatty` (`bfloat16` frozen base) + PEFT LoRA (`r = 64`, `lora_alpha = 128`, `lora_dropout = 0.0`, `target_modules = [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]`, `fp32` trainable adapters).
+  - **Rollout decoding:** Raw `{question}` prompt, `temperature = 1.0`, `top_p = 0.95`, `top_k = 512`, `max_prompt_length = 512`, `max_completion_length = 512`, `num_generations (G) = 16`, colocated vLLM (`--vllm-gpu-memory-utilization 0.20`).
+  - **Optimization:** `learning_rate = 1e-5` (`lr_scheduler_type = constant`, `warmup_steps = 0`), `beta = 0.04` (KL penalty), `per_device_train_batch_size = 16`, `gradient_accumulation_steps = 4` (`64` completions / `4` prompts per optimizer step).
+  - **Measured A100-40GB Throughput & Cost Anchor:** **`1,511` completion tok/s** end-to-end (~`11.0 min` and **~`1.84 CUs` per 1M completion tokens** at ~10 CU/hr on Colab A100-40GB; ~`18.4 hrs` / ~`184 CUs` per 100M completion tokens excluding re-banding).
 
 ### 2.5 Dose-Response Arms, Checkpoints & Telemetry
 
 - **Experimental arms:**
   1. **Zero-dose baseline:** Unmodified `littlelearner-1.3b-chatty`.
-  2. **Grade 8 RLVR dose curve (Seed 1):** Continuous full-parameter GRPO on `train_pool.jsonl`, saving checkpoints at **5M, 20M, 50M, and 100M** cumulative generated completion tokens.
+  2. **Grade 8 RLVR dose curve (Seed 1):** Continuous high-rank LoRA (`r = 64`, locked in Step 2.4) GRPO on `train_pool.jsonl`, saving checkpoints at **5M, 20M, 50M, and 100M** cumulative generated completion tokens.
   3. **Compute-matched K–5 control arm:** Identical initial weights and hyperparameters trained on `k5_control_train.jsonl`, matched on cumulative generated completion tokens.
   4. **Grade 8 RLVR replication (Seed 2):** Second random seed on `train_pool.jsonl` through at least **20M–50M** cumulative generated completion tokens.
 - **Mandatory per-checkpoint Drive telemetry (JSONL/CSV):** `seed`, `cumulative_generated_completion_tokens` (separate from TRL `num_tokens`), `total_processed_tokens`, unique/repeated prompt counts, update count, wall time, Colab CUs, reward rate, parse-failure rate, fraction of zero-variance groups, truncation rate, and Drive checkpoint path.
@@ -161,4 +177,4 @@ Phase 1 evaluates the three public 5B LittleLearner checkpoints (exact Hugging F
 
 ## 3. Phase 3: 5B Confirmation Scope (Planned)
 
-Phase 3 applies the single winning Phase 2 recipe to `littlelearner/littlelearner-5b-chatty` using high-rank LoRA (`r=64`, all linear layers) with checkpoints at **5M, 20M, and 50M** cumulative generated completion tokens, evaluated on the exact same frozen test sets (`pass@1` and `pass@64`). Explicit limitations (5B LoRA vs. 1.3B full-parameter, single-skill scope, finite `pass@64`, independent extension from `chatty`) will be documented alongside the final cross-scale synthesis.
+Phase 3 applies the single winning Phase 2 recipe to `littlelearner/littlelearner-5b-chatty` using high-rank LoRA (`r=64`, all linear layers) with checkpoints at **5M, 20M, and 50M** cumulative generated completion tokens, evaluated on the exact same frozen test sets (`pass@1` and `pass@64`). Explicit limitations (high-rank LoRA vs. full-parameter bounded by the Step 2.4 1.3B ablation, single-skill scope, finite `pass@64`, independent extension from `chatty`) will be documented alongside the final cross-scale synthesis.

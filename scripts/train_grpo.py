@@ -361,6 +361,12 @@ def main() -> None:
     parser.add_argument("--lora-r", type=int, default=0, help="0 = full-parameter GRPO; >0 = PEFT LoRA rank (e.g. 64).")
     parser.add_argument("--lora-alpha", type=int, default=128)
     parser.add_argument("--lora-dropout", type=float, default=0.0)
+    parser.add_argument(
+        "--init-lora-adapter",
+        type=Path,
+        default=None,
+        help="Optional existing PEFT LoRA adapter dir from a previous re-banding cycle to continue training against the original base KL reference.",
+    )
 
     # Crash-safe resume & cross-cycle tracker state
     parser.add_argument(
@@ -410,14 +416,15 @@ def main() -> None:
     # weights round 1e-6 AdamW updates to 0 under bf16 ULP!). With fp32 master weights +
     # GRPOConfig(bf16=True), forward/backward & vLLM still run fast bf16 while updates are exact.
     # For PEFT LoRA, frozen base weights can stay bf16 because LoRA adapters are fp32.
-    if args.lora_r > 0:
+    if args.lora_r > 0 or args.init_lora_adapter is not None:
         load_dtype = torch.bfloat16 if use_bf16 else torch.float16
     else:
         load_dtype = torch.float32
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
     print(
         f"Loading model {args.model} on {gpu_name} "
-        f"(load_dtype={load_dtype}, amp_bf16={use_bf16}, lora_r={args.lora_r}) ..."
+        f"(load_dtype={load_dtype}, amp_bf16={use_bf16}, lora_r={args.lora_r}, "
+        f"init_lora_adapter={args.init_lora_adapter}) ..."
     )
 
     model = AutoModelForCausalLM.from_pretrained(
@@ -427,7 +434,22 @@ def main() -> None:
     model.config.use_cache = False
 
     peft_config = None
-    if args.lora_r > 0:
+    if args.init_lora_adapter is not None:
+        from peft import PeftModel
+
+        print(f"Loading trainable PEFT LoRA adapter from {args.init_lora_adapter} ...")
+        model = PeftModel.from_pretrained(
+            model,
+            str(args.init_lora_adapter),
+            is_trainable=True,
+        )
+        # Keep trainable LoRA weights in fp32 for exact AdamW updates while frozen base stays bf16
+        for p in model.parameters():
+            if p.requires_grad and p.dtype != torch.float32:
+                p.data = p.data.float()
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+    elif args.lora_r > 0:
         from peft import LoraConfig
 
         peft_config = LoraConfig(
@@ -657,6 +679,7 @@ def main() -> None:
         "load_dtype": str(load_dtype),
         "amp_bf16": use_bf16,
         "lora_r": args.lora_r,
+        "init_lora_adapter": str(args.init_lora_adapter) if args.init_lora_adapter else None,
         "seed": args.seed,
         "reband_cycle": args.reband_cycle,
         "use_vllm": args.use_vllm,
