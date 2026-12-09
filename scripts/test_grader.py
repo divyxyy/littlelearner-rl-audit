@@ -71,3 +71,43 @@ def test_uses_last_answer_line_if_self_corrected():
     res = grade_response(resp, "12")
     assert res.is_correct is True
     assert res.parse_failed is False
+
+
+def test_strict_scalar_rejects_symbolic_expressions_while_lenient_preserves_legacy():
+    # Documented audit cases: lenient fallback accepted "4k" and "-6y", strict must reject
+    for payload, gold in [
+        ("Answer: 4k", "4"),
+        ("Answer: -6y", "-6"),
+        ("Answer: 4 k", "4"),
+        ("Answer: x = 4k", "4"),
+        ("Answer: 4*k", "4"),
+        ("Answer: 4 + x", "4"),
+        ("Answer: 4/k", "4"),
+    ]:
+        lenient = grade_response(payload, gold, strict_scalar=False)
+        strict = grade_response(payload, gold, strict_scalar=True)
+        assert lenient.is_correct is True
+        assert strict.is_correct is False
+        assert strict.parse_failed is True
+        assert strict.reason == "non_scalar_answer_line"
+
+    # Unsolved equation with 2 numbers should still fail as conflicting numbers
+    eq_strict = grade_response("Answer: 2x = 8", "8", strict_scalar=True)
+    assert eq_strict.is_correct is False
+    assert eq_strict.parse_failed is True
+    assert eq_strict.reason == "conflicting_numbers_in_answer_line"
+
+
+def test_strict_scalar_accepts_clean_scalars_assignments_and_units():
+    assert grade_response("Answer: 4", "4", strict_scalar=True).is_correct is True
+    assert grade_response("Answer: -6", "-6", strict_scalar=True).is_correct is True
+    assert grade_response("Answer: x = 4", "4", strict_scalar=True).is_correct is True
+    assert grade_response("Answer: k = -19/13", "-19/13", strict_scalar=True).is_correct is True
+    assert grade_response("Answer: $34.843", "34.843", strict_scalar=True).is_correct is True
+    assert grade_response("Answer: -$34.84", "-34.84", strict_scalar=True).is_correct is True
+    assert grade_response("Answer: - $34.84 dollars", "-34.84", strict_scalar=True).is_correct is True
+    assert grade_response("Answer: -$-34", "-34", strict_scalar=True).is_correct is False
+    assert grade_response("Answer: 93.8 hours.", "93.8", strict_scalar=True).is_correct is True
+    assert grade_response("Answer: 1 1/2 cups", "3/2", strict_scalar=True).is_correct is True
+    assert grade_response("Answer: 40%", "40", strict_scalar=True).is_correct is True
+    assert grade_response("Answer: **-9/4**", "-2.25", strict_scalar=True).is_correct is True

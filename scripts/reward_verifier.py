@@ -49,10 +49,20 @@ def extract_completion_text(completion: Any) -> str:
     return str(completion)
 
 
-def score_single(completion: Any, gold_answer: str) -> tuple[float, GradeResult]:
+def score_single(
+    completion: Any,
+    gold_answer: str,
+    *,
+    strict_scalar: bool = False,
+) -> tuple[float, GradeResult]:
     """Deterministically score one completion: 1.0 if exact verified Answer:, else 0.0."""
     text = extract_completion_text(completion)
-    grade = grade_response(text, str(gold_answer), require_answer_line=True)
+    grade = grade_response(
+        text,
+        str(gold_answer),
+        require_answer_line=True,
+        strict_scalar=strict_scalar,
+    )
     return (1.0 if grade.is_correct else 0.0), grade
 
 

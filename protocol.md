@@ -112,9 +112,12 @@ Phase 1 evaluates the three public 5B LittleLearner checkpoints (exact Hugging F
   - `data/phase2/k5_control_train.jsonl` — 4,500 synthetic K–5 arithmetic/word-problem items for the compute-matched RL control arm (MathCAMPS excluded), SHA-256 `afd27970bd6322f8b9b04d5e8fc5e6f020877a736d6860ff3681e7c6a37ee9b1`.
   - `data/phase2/grade5_retention.jsonl` — Complete Grade 5 MathCAMPS single-numeric retention slice (all 678 items), SHA-256 `bd73fadaa73995849138dfae28ac07e6544d6653822098d4084ec57bb30ddd0e`.
 
-### 2.3 Binary Verifier & Segmented Difficulty Banding (Locked — Option B)
+### 2.3 Binary Verifier, Pre-Eval Verifier Audit & Segmented Difficulty Banding (Locked — Option B)
 
-- **Reward function (`scripts/reward_verifier.py`):** Deterministic binary wrapper around `scripts/grader.py` (`1.0` for exact verified final `Answer:`, `0.0` otherwise; gold answer never enters the prompt; parse failures, wrong math, and zero-variance group fractions tracked separately).
+- **Training reward function (`scripts/reward_verifier.py`):** Deterministic binary wrapper around `scripts/grader.py` (`strict_scalar=False` during Step 2.5 training and re-banding: `1.0` for verified final `Answer:`, `0.0` otherwise; gold answer never enters the prompt; parse failures, wrong math, and zero-variance group fractions tracked separately).
+- **Pre-Step-2.6 Verifier Audit Disclosure (Logged December 9, 2026 — before evaluating any trained checkpoint):**
+  - An independent audit of the `zero_dose` `sealed_transfer` sampled cache identified a fallback bug in `scripts/grader.py` (`strict_scalar=False`): when `parse_numeric(raw_line)` fails, `_NUM_TOKEN_RE.findall(raw_line)` accepts any payload containing a single numeric token, crediting two unsolved symbolic `zero_dose` traces ending in `Answer: -6y` and `Answer: 4k` (`4k` was that item's only credited sample out of 64).
+  - Because the same `strict_scalar=False` verifier drives Step 2.5 training rewards and re-banding, we **do not** alter running training arms mid-stream or discard legacy scores; instead, we lock **dual grading** for all Step 2.6 evaluations (see §2.6): preserving original lenient scores (`strict_scalar=False`) to measure any reward-hacking / verifier-loophole inflation (`lenient_only_*` counts), while adopting **`strict_scalar=True`** (rejecting symbolic payloads like `4k`, `-6y`, `2x = 8`, `4 + x` as `non_scalar_answer_line`) as the **primary Step 2.6 capability metric**.
 - **Step 2.2 empirical diagnostic results (`littlelearner-1.3b-chatty` on `dev_split.jsonl`, `N = 180`, `n = 16`, `top_p = 0.95`, `max_new_tokens = 512`, L4 `bfloat16`):**
   - **`T = 1.00` (5,000.9 comp tok/s, 96.2s):** Clean reasoning (`0.0%–0.1%` truncation; `10.1%–21.8%` parse failure). Mixed `1–15/16` band: **Rung 1 = `12/60` (`20.0%`)** (`r1_onestep_addsub` `50.0%`), **Rung 2 = `2/60` (`3.3%`)**, **Rung 3 = `4/60` (`6.7%`)**; **Overall = `18/180` (`10.0%`)**, `0/180` saturated. Extrapolates to ~450 active trainable items in the 4,500-item `train_pool.jsonl`.
   - **`T = 2.00` (4,483.7 comp tok/s, 289.5s):** Severe off-manifold collapse (`98.2%–99.8%` parse failure, `77.6%–80.4%` truncation, only `1/180` (`0.6%`) mixed-band items). Eliminated as a rollout setting under `top_p = 0.95`.
@@ -146,31 +149,44 @@ Phase 1 evaluates the three public 5B LittleLearner checkpoints (exact Hugging F
   - **Optimization:** `learning_rate = 1e-5` (`lr_scheduler_type = constant`, `warmup_steps = 0`), `beta = 0.04` (KL penalty), `per_device_train_batch_size = 16`, `gradient_accumulation_steps = 4` (`64` completions / `4` prompts per optimizer step).
   - **Measured A100-40GB Throughput & Cost Anchor:** **`1,511` completion tok/s** end-to-end (~`11.0 min` and **~`1.84 CUs` per 1M completion tokens** at ~10 CU/hr on Colab A100-40GB; ~`18.4 hrs` / ~`184 CUs` per 100M completion tokens excluding re-banding).
 
-### 2.5 Dose-Response Arms, Checkpoints & Telemetry
+### 2.5 Dose-Response Arms, Segmented GRPO Mechanics & Telemetry
 
-- **Experimental arms:**
+- **Intervention characterization:** **Segmented high-rank LoRA (`r = 64`) GRPO at matched tracked completion-token doses.**
+  - **Confirmed TRL `1.19.0` cross-cycle semantics (`scripts/run_phase2_arm.py` + `trl/trainer/grpo_trainer.py`):** At each re-band cycle boundary (`c ≥ 1`), the launcher starts a fresh `train_grpo.py` segment that (a) carries forward the previous cycle's PEFT LoRA adapter (`--init-lora-adapter`), (b) resets AdamW optimizer state, and (c) passes `peft_config=None` to `GRPOTrainer`, which copies the cycle-start `PeftModel` into the KL reference (`ref_model`, functioning as a periodic KL reference reset). This behavior applies identically to both `g8_seed1` and `k5_control`.
+  - **Token dose accounting & hardware:** `CompletionTokenTracker` counts generated completion tokens by re-encoding decoded rollout text with the checkpoint tokenizer, so milestone budgets (`5M, 20M, 50M, 100M`) are tracked estimates. `g8_seed1` ran on Colab A100-40GB (`bfloat16`) and `k5_control` ran in parallel on Colab L4-24GB (`bfloat16`) with identical hyperparameters, batch/gradient-accumulation sizes (`16 × 4`), and seed schedule (`42 + cycle`).
+- **Experimental arms & pre-committed comparison matrix (Locked December 9, 2026 — before reading any trained held-out scores):**
   1. **Zero-dose baseline:** Unmodified `littlelearner-1.3b-chatty`.
-  2. **Grade 8 RLVR dose curve (Seed 1):** Continuous high-rank LoRA (`r = 64`, locked in Step 2.4) GRPO on `train_pool.jsonl`, saving checkpoints at **5M, 20M, 50M, and 100M** cumulative generated completion tokens.
-  3. **Compute-matched K–5 control arm:** Identical initial weights and hyperparameters trained on `k5_control_train.jsonl`, matched on cumulative generated completion tokens.
-  4. **Grade 8 RLVR replication (Seed 2):** Second random seed on `train_pool.jsonl` through at least **20M–50M** cumulative generated completion tokens.
+  2. **Grade 8 RLVR dose curve (`g8_seed1`):** Segmented high-rank LoRA (`r = 64`) GRPO on `train_pool.jsonl`, saving named checkpoints at **5M, 20M, 50M, and 100M** tracked completion tokens.
+  3. **Token-dose-matched K–5 control arm (`k5_control`):** Identical initial weights, LoRA config, and hyperparameters trained on `k5_control_train.jsonl`, saving named checkpoints at **5M, 20M, and 50M** tracked completion tokens.
+     - *Paired arm comparisons:* Primary paired `g8_seed1` vs. `k5_control` comparisons are pre-committed at **5M, 20M, and 50M** as control checkpoints become available.
+     - *100M endpoint scope:* Because `k5_control` is scheduled to end at `50M`, the `100M` `g8_seed1` checkpoint supports a **within-arm dose-response comparison vs. `zero_dose` (and vs. `g8_seed1` `50M`)**, not a compute-matched comparison against `k5_control` (unless `k5_control` is later extended to `100M`).
+  4. **Grade 8 RLVR replication (`g8_seed2`):** Second random seed (`base_seed = 123`) on `train_pool.jsonl` through **20M–50M** tracked completion tokens. If deferred or omitted due to compute or schedule limits, this must be explicitly logged as a **protocol deviation** in `report/phase2_rlvr_report.md` rather than treated as optional.
 - **Mandatory per-checkpoint Drive telemetry (JSONL/CSV):** `seed`, `cumulative_generated_completion_tokens` (separate from TRL `num_tokens`), `total_processed_tokens`, unique/repeated prompt counts, update count, wall time, Colab CUs, reward rate, parse-failure rate, fraction of zero-variance groups, truncation rate, and Drive checkpoint path.
 
 ### 2.6 Evaluation & Pre-Committed Interpretation Rules
 
-- **Evaluation suite:** Evaluate all 7 saved checkpoints at **`pass@1`** (greedy) and **`pass@64`** (sampled) on:
-  1. `data/phase2/sealed_transfer_test.jsonl` (~100 items)
-  2. MathCAMPS Grade 8 (`8.EE.C.7`, 100 items)
-  3. `data/phase2/grade5_retention.jsonl` (Grade 5 retention check)
+- **Evaluation suite:** Evaluate `zero_dose` and all saved milestone checkpoints at **`pass@1`** (greedy) and **`pass@64`** (sampled, `T = 1.0, top_p = 0.95`, `max_new_tokens = 512`) on:
+  1. `data/phase2/sealed_transfer_test.jsonl` (`100` items)
+  2. MathCAMPS Grade 8 (`8.EE.C.7`, `100` items)
+  3. `data/phase2/grade5_retention.jsonl` (`678` items, Grade 5 retention check)
+- **Dual lenient + strict-scalar grading (`scripts/eval_phase2_suite.py`, locked December 9, 2026):**
+  - Every greedy and sampled generation is scored under **both** `strict_scalar=False` (original lenient grader, preserved for continuity and training-reward auditing) and **`strict_scalar=True`** (**primary capability metric** for all Step 2.6 claims).
+  - For every sampled item, store all 64 `sample_extracted_raws`, `num_lenient_only_matches`, and earliest passing traces under both graders. Legacy pre-audit sampled caches (`zero_dose`) are backed up untouched to `.legacy_backup.jsonl` and refreshed via `--require-strict-sampled`; legacy greedy caches are backfilled deterministically in pure Python from stored `response_text`.
 - **Statistical & qualitative analysis (`analysis/analyze_phase2.py`):**
-  - **Disaggregated reporting:** Report `sealed_transfer_test.jsonl` results separately for `symbolic_heldout` (`n=60`) and `word_problem_multistep_linear` (`n=40`, stratified by `two_sided_contextual` (`n=28`), `one_sided_fixed_total` (`n=11`), and `verbal_equation_translation` (`n=1`, reported descriptively only)) alongside the combined 100-item score.
-  - **Paired inference:** Paired deltas (Grade 8 arm vs. zero-dose and vs. K–5 control) with family-level bootstrap 95% confidence intervals (clustered by `template_family_id`).
-  - **Pre-registered question-independent `pass@64` guessing baseline:** Assign every item the identical deterministic 64-guess list of positive integers `{1, 2, ..., 64}` once each. Reference coverage on `sealed_transfer_test.jsonl`: **33/40 (`82.5%`)** on `word_problem_multistep_linear`, **4/60 (`6.7%`)** on `symbolic_heldout`, and **37/100 (`37.0%`)** overall. Report this baseline alongside model `pass@64` by subset; treat `symbolic_heldout` (low `6.7%` guessing coverage) as the primary `pass@64` transfer signal and require equation-modeling trace verification on word-problem gains.
-  - **Equation-modeling trace audit rubric (selection & grading):**
-    - *Selection:* Audit **100%** of greedy `pass@1` passing word-problem traces per checkpoint; for `pass@64` passing word problems where greedy failed, inspect the earliest passing sample (all items if ≤ 20 pass, or a fixed-seed stratified sample of 20 items across families if > 20 pass).
-    - *Valid-equation criterion:* A passing word-problem trace is credited as algebraic equation modeling only if it (a) uses an explicit variable for the unknown, (b) states a mathematically equivalent equation representing the prompt's quantities and relationship, and (c) derives the final scalar via valid algebraic steps from that equation (not an unmodeled arithmetic workaround or lucky guess). Report raw scalar accuracy and equation-verified pass counts side by side.
+  - **Disaggregated reporting:** Report `sealed_transfer_test.jsonl` results separately for `symbolic_heldout` (`n=60`, **including all 6 individual `sym:<template_family_id>` family deltas alongside the aggregate**) and `word_problem_multistep_linear` (`n=40`, stratified by `two_sided_contextual` (`n=28`), `one_sided_fixed_total` (`n=11`), and `verbal_equation_translation` (`n=1`, reported descriptively only)) alongside the combined 100-item score.
+  - **Paired inference & suite-specific uncertainty intervals:**
+    - `sealed_transfer_test.jsonl`: Paired deltas (`g8_seed1` vs. `zero_dose`, and vs. `k5_control` at matched `5M, 20M, 50M` doses) with family-level bootstrap 95% confidence intervals (clustered by `template_family_id`), reported alongside all 6 individual symbolic family deltas so small-cluster uncertainty is transparent.
+    - `mathcamps_g8` (`n=100`): Because all 100 items share a single template label (`mc_8.EE.C.7`), a family-level bootstrap cannot estimate between-family variance; report **item-level paired bootstrap 95% CIs explicitly labeled as within-template uncertainty**.
+    - `grade5_retention` (`n=678`): Report overall paired deltas, per-`standard` slices, and standard-clustered + item-level bootstrap CIs.
+  - **Pre-registered question-independent `pass@64` guessing baseline:** Assign every item the identical deterministic 64-guess list of positive integers `{1, 2, ..., 64}` once each. Reference coverage on `sealed_transfer_test.jsonl`: **33/40 (`82.5%`)** on `word_problem_multistep_linear`, **4/60 (`6.7%`)** on `symbolic_heldout`, and **37/100 (`37.0%`)** overall. Report this baseline alongside strict-scalar model `pass@64` by subset; treat strict-scalar `symbolic_heldout` (low `6.7%` guessing coverage) as the primary `pass@64` transfer signal and require trace verification on both symbolic and word-problem gains.
+  - **Symbolic derivation & word-problem equation-modeling trace audit rubric (selection & grading):**
+    - *Word-problem selection:* Audit **100%** of strict greedy `pass@1` passing word-problem traces per checkpoint; for strict `pass@64` passing word problems where greedy failed, inspect the earliest strict passing sample (all items if ≤ 20 pass, or a fixed-seed stratified sample of 20 items across families if > 20 pass).
+    - *Symbolic selection:* Audit **100%** of strict greedy `pass@1` passing `symbolic_heldout` traces and all earliest strict `pass@64` passing traces (all items if ≤ 20 pass, or a fixed-seed stratified sample of 20 across all 6 families if > 20 pass), plus all `lenient_only` passes to verify whether RL amplifies verifier-loophole formatting.
+    - *Valid-derivation criteria:* A passing word-problem trace is credited as algebraic equation modeling only if it (a) uses an explicit variable for the unknown, (b) states a mathematically equivalent equation representing the prompt's quantities and relationship, and (c) derives the final scalar via valid algebraic steps from that equation. A passing symbolic trace is credited as valid algebraic derivation only if it reaches the scalar via sound equation manipulation rather than lucky arithmetic cancellation or unsolved symbolic leakage. Report strict scalar accuracy, lenient scalar accuracy, and trace-verified pass counts side by side.
 - **Pre-committed interpretation rules (Yue et al. 2025; ProRL 2025):**
-  - **`pass@1` increases while `pass@64` stays flat:** Probability sharpening of already-reachable trajectories.
-  - **Gains at both `pass@1` and `pass@64` on held-out symbolic/word tasks (exceeding K–5 control without Grade 5 collapse):** Bounded capability transfer.
+  - **`pass@1` increases while strict `pass@64` stays flat:** Probability sharpening of already-reachable trajectories.
+  - **Gains at both strict `pass@1` and strict `pass@64` on held-out symbolic/word tasks (exceeding matched `k5_control` without Grade 5 collapse, confirmed by trace audits):** Bounded capability transfer.
+  - **Lenient gains without strict gains:** Verifier-loophole / formatting exploitation rather than mathematical capability gain.
   - **Null result:** Bounded by model scale, task family, binary verifier, curriculum, and token dose.
 
 ---
